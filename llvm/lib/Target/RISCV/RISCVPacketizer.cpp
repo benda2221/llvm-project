@@ -14,6 +14,8 @@
 #include "RISCV.h"
 #include "RISCVSubtarget.h"
 #include "RISCVVLIWBundleUtils.h"
+#include "llvm/ADT/ArrayRef.h"
+#include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/Statistic.h"
 #include "llvm/ADT/StringExtras.h"
 #include "llvm/CodeGen/DFAPacketizer.h"
@@ -43,8 +45,10 @@ STATISTIC(NumShallowDataEdges,
           "[riscv-packetizer] Accepted shallow Data edges");
 STATISTIC(NumShallowEndpointPairs,
           "[riscv-packetizer] Accepted shallow dependency endpoint pairs");
-STATISTIC(NumRejectedSecondDataPair,
-          "[riscv-packetizer] Candidates rejected by a second Data pair");
+STATISTIC(NumRejectedShallowChain,
+          "[riscv-packetizer] Candidates rejected by a shallow RAW chain");
+STATISTIC(NumRejectedMultipleProducers,
+          "[riscv-packetizer] Candidates needing two shallow producers");
 STATISTIC(NumSlotConstraintSplits, "[riscv-packetizer] Packets split because "
                                    "slot constraints had no solution");
 
@@ -370,15 +374,19 @@ bool RISCVPacketizerList::buildTrialPacketState(
             !RISCVVLIW::isShallowDepOK(
                 *NewSU->getInstr(), RISCVVLIW::ShallowDepRole::Consumer, IID))
           return false;
-        if (TrialState.ShallowProducer &&
-            (TrialState.ShallowProducer != OldSU ||
-             TrialState.ShallowConsumer != NewSU)) {
-          ++NumRejectedSecondDataPair;
-          return false;
+        // NewSU is appended in program order, so its only possible role
+        // on a new Data edge is consumer.
+        for (const ShallowEdge &Edge : TrialState.ShallowEdges) {
+          if (Edge.Consumer == OldSU) {
+            ++NumRejectedShallowChain;
+            return false;
+          }
+          if (Edge.Consumer == NewSU && Edge.Producer != OldSU) {
+            ++NumRejectedMultipleProducers;
+            return false;
+          }
         }
-        TrialState.ShallowProducer = OldSU;
-        TrialState.ShallowConsumer = NewSU;
-        TrialState.ShallowDataRegs.push_back(Dep.getReg());
+        TrialState.ShallowEdges.push_back({OldSU, NewSU, Dep.getReg()});
         TrialState.MustPrecede[OldIdx][NewIdx] = true;
         break;
       case SDep::Output:
@@ -410,33 +418,22 @@ bool RISCVPacketizerList::buildTrialPacketState(
   return false;
 }
 
-void RISCVPacketizerList::markShallowInternalReads(
-    const PacketDependencyState &State) const {
-  if (!State.ShallowConsumer)
-    return;
-
-  MachineInstr *Consumer = State.ShallowConsumer->getInstr();
-  for (Register Reg : State.ShallowDataRegs) {
-    bool Marked = false;
-    for (MachineOperand &MO : Consumer->operands()) {
-      if (!isShallowHardwareUseOperand(*Consumer, MO, Reg))
-        continue;
-      MO.setIsInternalRead(true);
-      Marked = true;
-    }
-    assert(Marked && "SDep::Data register is not a consumer operand");
-  }
-}
-
 bool RISCVPacketizerList::commitCandidateToPacketState(SUnit *NewSU) {
   PacketDependencyState TrialState;
   if (!buildTrialPacketState(NewSU, TrialState))
     return false;
-  NumShallowDataEdges +=
-      TrialState.ShallowDataRegs.size() - PacketState.ShallowDataRegs.size();
-  if (!PacketState.ShallowProducer && TrialState.ShallowProducer)
+  ArrayRef<ShallowEdge> NewEdges =
+      ArrayRef(TrialState.ShallowEdges)
+          .drop_front(PacketState.ShallowEdges.size());
+  NumShallowDataEdges += NewEdges.size();
+  // All new edges reach NewSU from a single producer.
+  if (!NewEdges.empty())
     ++NumShallowEndpointPairs;
-  markShallowInternalReads(TrialState);
+  MachineInstr &Consumer = *NewSU->getInstr();
+  for (const ShallowEdge &Edge : NewEdges)
+    for (MachineOperand &MO : Consumer.operands())
+      if (isShallowHardwareUseOperand(Consumer, MO, Edge.Reg))
+        MO.setIsInternalRead(true);
   PacketState = std::move(TrialState);
   return true;
 }
@@ -453,26 +450,13 @@ bool RISCVPacketizerList::isLegalToPacketizeTogether(SUnit *SUI, SUnit *SUJ) {
 }
 
 bool RISCVPacketizerList::isLegalToPruneDependencies(SUnit *SUI, SUnit *SUJ) {
-  if (DisableShallowDependency)
+  if (!llvm::is_contained(PacketState.SUnits, SUJ) ||
+      !llvm::any_of(SUJ->Succs, [SUI](const SDep &Dep) {
+        return Dep.getSUnit() == SUI && Dep.getKind() == SDep::Data;
+      }))
     return false;
-  const InstrItineraryData *IID = MF.getSubtarget().getInstrItineraryData();
-  bool HasData = false;
-  for (const SDep &Dep : SUJ->Succs) {
-    if (Dep.getSUnit() != SUI || Dep.getKind() != SDep::Data)
-      continue;
-    HasData = true;
-    if (!Dep.isAssignedRegDep() ||
-        !hasShallowHardwareUse(*SUI->getInstr(), Dep.getReg()) ||
-        !RISCVVLIW::isShallowDepOK(*SUJ->getInstr(),
-                                   RISCVVLIW::ShallowDepRole::Producer, IID) ||
-        !RISCVVLIW::isShallowDepOK(*SUI->getInstr(),
-                                   RISCVVLIW::ShallowDepRole::Consumer, IID))
-      return false;
-    if (PacketState.ShallowProducer && (PacketState.ShallowProducer != SUJ ||
-                                        PacketState.ShallowConsumer != SUI))
-      return false;
-  }
-  return HasData;
+  PacketDependencyState TrialState;
+  return buildTrialPacketState(SUI, TrialState);
 }
 
 bool RISCVPacketizerList::shouldAddToPacket(const MachineInstr &MI) {

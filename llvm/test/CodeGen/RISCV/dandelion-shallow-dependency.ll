@@ -31,8 +31,7 @@ entry:
   ret i32 %third
 }
 
-; A three-operation chain still contains two Data endpoint pairs, so only its
-; first producer/consumer pair can be shallow in one packet.
+; The XOR consumes a forwarded value, so it cannot forward to SUB in this packet.
 ; SHALLOW-LABEL: name: dependent_chain
 ; SHALLOW: ADDI
 ; SHALLOW-NEXT: renamable {{.*}} = XOR internal

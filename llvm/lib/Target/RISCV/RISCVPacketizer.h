@@ -27,19 +27,21 @@ class MachineLoopInfo;
 class InstrItineraryData;
 
 class RISCVPacketizerList : public VLIWPacketizerList {
+    struct ShallowEdge {
+      SUnit *Producer;
+      SUnit *Consumer;
+      Register Reg;
+    };
+
     struct PacketDependencyState {
       SmallVector<SUnit *, RISCVVLIW::DandelionSlots> SUnits;
-      SUnit *ShallowProducer = nullptr;
-      SUnit *ShallowConsumer = nullptr;
-      SmallVector<Register, 4> ShallowDataRegs;
+      SmallVector<ShallowEdge, RISCVVLIW::DandelionSlots> ShallowEdges;
       RISCVVLIW::SlotOrderMatrix MustPrecede{};
       SmallVector<int, RISCVVLIW::DandelionSlots> AssignedSlots;
 
       void clear() {
         SUnits.clear();
-        ShallowProducer = nullptr;
-        ShallowConsumer = nullptr;
-        ShallowDataRegs.clear();
+        ShallowEdges.clear();
         MustPrecede = {};
         AssignedSlots.clear();
       }
@@ -62,8 +64,6 @@ private:
 
     bool buildTrialPacketState(SUnit *NewSU,
                                PacketDependencyState &TrialState) const;
-
-    void markShallowInternalReads(const PacketDependencyState &State) const;
 
     bool commitCandidateToPacketState(SUnit *NewSU);
 
