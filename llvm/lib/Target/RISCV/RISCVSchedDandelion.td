@@ -200,7 +200,7 @@ def DandelionIIC_FPU : InstrItinData<
 
 def DandelionIIC_FPUToGPR : InstrItinData<
   IIC_FPUToGPR,
-  [InstrStage<3, [RISCV_SLOT0]>],
+  [InstrStage<3, [RISCV_SLOT0, RISCV_SLOT1, RISCV_SLOT2]>],
   [4, 1, 1],
   [Dandelion_WB_Bypass,
    Dandelion_WB_Bypass,
