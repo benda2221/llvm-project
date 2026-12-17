@@ -12,6 +12,7 @@
 --- |
   define void @raw_split() { ret void }
   define void @waw_priority() { ret void }
+  define void @waw_slot2() { ret void }
   define void @waw_reverse_split() { ret void }
 ...
 ---
@@ -36,21 +37,37 @@ body: |
     PseudoRET
 ...
 
-# A WAW is legal when the later write has a higher legal slot. FEQ_S is fixed
-# at slot 0 and ADDI is assigned a later slot. The highest-slot definition is
+# A WAW is legal when the later write has a higher legal slot. FEQ_S uses
+# slot 0 and ADDI is assigned a later slot. The highest-slot definition is
 # the live packet output.
 # CHECK-LABEL: name: waw_priority
 # CHECK: BUNDLE {{[0-9]+}}, implicit-def $x13,
 # CHECK-NEXT: dead renamable $x13 = FEQ_S
 # CHECK-NEXT: renamable $x13 = ADDI
 
-# A later write that is restricted to a lower slot cannot share a packet with
-# the earlier write, because the RTL write-port priority would select the
-# wrong architectural result.
+# FEQ_S may also follow an integer write in the same packet by using slot 2.
+# CHECK-LABEL: name: waw_slot2
+# CHECK: BUNDLE {{[0-9]+}}, {{.*}}implicit-def $x13,
+# CHECK-NEXT: $x0 = FEQ_S
+# CHECK-NEXT: dead renamable $x13 = ADDI
+# CHECK-NEXT: renamable $x13 = FEQ_S
+---
+name: waw_slot2
+tracksRegLiveness: true
+body: |
+  bb.0:
+    liveins: $x10
+    dead renamable $x13 = ADDI renamable $x10, 1
+    renamable $x13 = FEQ_S undef $f0_f, undef $f0_f
+    SB killed renamable $x13, killed renamable $x10, 0
+    PseudoRET
+...
+
+# MUL uses slot 3 or 4. A later FEQ_S cannot take a higher slot, so these
+# writes must split to preserve the final value of x13.
 # CHECK-LABEL: name: waw_reverse_split
 # CHECK: BUNDLE {{[0-9]+}}
-# CHECK-NEXT: $x0 = FEQ_S
-# CHECK-NEXT: renamable $x13 = ADDI
+# CHECK: dead renamable $x13 = MUL
 # CHECK: BUNDLE {{[0-9]+}}
 # CHECK-NEXT: renamable $x13 = FEQ_S
 ---
@@ -59,7 +76,7 @@ tracksRegLiveness: true
 body: |
   bb.0:
     liveins: $x10
-    dead renamable $x13 = ADDI renamable $x10, 1
+    dead renamable $x13 = MUL renamable $x10, renamable $x10
     renamable $x13 = FEQ_S undef $f0_f, undef $f0_f
     SB killed renamable $x13, killed renamable $x10, 0
     PseudoRET

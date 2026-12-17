@@ -37,4 +37,3 @@ entry:
 ; SHALLOW-NEXT: renamable {{.*}} = XOR internal
 ; SHALLOW: BUNDLE 3640313480,
 ; SHALLOW: SUB
-

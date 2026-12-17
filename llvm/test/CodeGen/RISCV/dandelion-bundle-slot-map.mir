@@ -75,6 +75,7 @@ body: |
     }
 ...
 
+# FEQ_S can write a GPR in slots 0-2. Encode slot 3 to test an illegal slot.
 #--- bad-slot.mir
 --- |
   define void @bad_slot() { ret void }
@@ -84,7 +85,7 @@ name: bad_slot
 tracksRegLiveness: true
 body: |
   bb.0:
-    BUNDLE 3506438145 {
+    BUNDLE 3506438147 {
       renamable $x13 = FEQ_S undef $f0_f, undef $f0_f
     }
 ...
