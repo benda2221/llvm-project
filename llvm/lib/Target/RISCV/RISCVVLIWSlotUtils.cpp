@@ -20,9 +20,9 @@ using namespace llvm;
 
 void RISCVVLIW::PacketLegalityState::clear() {
   SUnits.clear();
-  ShallowProducer = nullptr;
-  ShallowConsumer = nullptr;
-  ShallowDataRegs.clear();
+  ShallowEdges.clear();
+  ShallowPairs = 0;
+  Failure = PacketFailure::Other;
   MustPrecede = {};
   AssignedSlots.clear();
 }
@@ -158,7 +158,7 @@ bool RISCVVLIW::buildPacketLegalityState(
       SUnit *Consumer = Units[J];
 
       switch (Dep.getKind()) {
-      case SDep::Data:
+      case SDep::Data: {
         if (!AllowShallowDependencies || !Dep.isAssignedRegDep() ||
             !hasShallowHardwareUse(*Consumer->getInstr(), Dep.getReg()) ||
             !isShallowDepOK(*Producer->getInstr(),
@@ -166,16 +166,29 @@ bool RISCVVLIW::buildPacketLegalityState(
             !isShallowDepOK(*Consumer->getInstr(),
                             ShallowDepRole::Consumer, IID))
           return false;
-        if (State.ShallowProducer &&
-            (State.ShallowProducer != Producer ||
-             State.ShallowConsumer != Consumer))
-          return false;
-        State.ShallowProducer = Producer;
-        State.ShallowConsumer = Consumer;
-        State.ShallowDataRegs.push_back(Dep.getReg());
+        // Edges can be discovered in either order. Allow independent pairs
+        // and fan-out, but no chain or second producer for a consumer.
+        bool NewPair = true;
+        for (const ShallowEdge &Edge : State.ShallowEdges) {
+          if (Edge.Consumer == Producer || Edge.Producer == Consumer) {
+            State.Failure = PacketFailure::ShallowChain;
+            return false;
+          }
+          if (Edge.Consumer != Consumer)
+            continue;
+          if (Edge.Producer != Producer) {
+            State.Failure = PacketFailure::MultipleProducers;
+            return false;
+          }
+          NewPair = false;
+        }
+        if (NewPair)
+          ++State.ShallowPairs;
+        State.ShallowEdges.push_back({Producer, Consumer, Dep.getReg()});
         State.MustPrecede[I][J] = true;
         AtomMustPrecede[DefAtoms[I]][FirstAtoms[J]] = true;
         break;
+      }
       case SDep::Output:
         State.MustPrecede[I][J] = true;
         AtomMustPrecede[DefAtoms[I]][DefAtoms[J]] = true;
@@ -198,8 +211,10 @@ bool RISCVVLIW::buildPacketLegalityState(
   }
 
   SmallVector<int, DandelionSlots> AtomSlots;
-  if (!assignSlotMasks(SlotMasks, AtomMustPrecede, AtomSlots))
+  if (!assignSlotMasks(SlotMasks, AtomMustPrecede, AtomSlots)) {
+    State.Failure = PacketFailure::SlotConstraints;
     return false;
+  }
   for (unsigned DefAtom : DefAtoms)
     State.AssignedSlots.push_back(AtomSlots[DefAtom]);
   return true;
@@ -207,14 +222,11 @@ bool RISCVVLIW::buildPacketLegalityState(
 
 void RISCVVLIW::markShallowInternalReads(
     const PacketLegalityState &State) {
-  if (!State.ShallowConsumer)
-    return;
-
-  MachineInstr *Consumer = State.ShallowConsumer->getInstr();
-  for (Register Reg : State.ShallowDataRegs) {
+  for (const ShallowEdge &Edge : State.ShallowEdges) {
+    MachineInstr *Consumer = Edge.Consumer->getInstr();
     bool Marked = false;
     for (MachineOperand &MO : Consumer->operands()) {
-      if (!isShallowHardwareUseOperand(*Consumer, MO, Reg))
+      if (!isShallowHardwareUseOperand(*Consumer, MO, Edge.Reg))
         continue;
       MO.setIsInternalRead(true);
       Marked = true;

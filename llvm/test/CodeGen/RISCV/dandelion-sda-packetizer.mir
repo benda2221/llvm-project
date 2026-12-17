@@ -85,14 +85,19 @@ body: |
     PseudoRET
 ...
 
-# The two independent RAW pairs must occupy different packets.  A packet
-# may mark only its own producer-consumer pair as an internal read.
+# Both independent RAW pairs fit in one packet. Each consumer reads the
+# result of its own producer, including after padding.
 # SDA-LABEL: name: two_raw_pairs
 # SDA: BUNDLE {{[0-9]+}},
-# SDA-NEXT: renamable $x13 = ADDI
-# SDA-NEXT: }
-# SDA-NEXT: BUNDLE {{[0-9]+}},
 # SDA-NEXT: renamable $x15 = XORI
 # SDA-NEXT: renamable $x16 = SUB internal renamable $x15
-# SDA-NEXT: renamable $x14 = ADD renamable $x13
-# SDA-NOT: internal renamable $x13
+# SDA-NEXT: renamable $x13 = ADDI
+# SDA-NEXT: renamable $x14 = ADD internal renamable $x13
+
+# PAD-LABEL: name: two_raw_pairs
+# PAD: BUNDLE 3640313480,
+# PAD-NEXT: $x0 = FEQ_S
+# PAD-NEXT: renamable $x15 = XORI
+# PAD-NEXT: renamable $x16 = SUB internal renamable $x15
+# PAD-NEXT: renamable $x13 = ADDI
+# PAD-NEXT: renamable $x14 = ADD internal renamable $x13

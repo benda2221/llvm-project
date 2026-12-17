@@ -55,6 +55,12 @@ STATISTIC(NumShallowDataEdges,
           "[riscv-packetizer] Accepted shallow Data edges");
 STATISTIC(NumShallowEndpointPairs,
           "[riscv-packetizer] Accepted shallow dependency endpoint pairs");
+STATISTIC(NumRejectedShallowChain,
+          "[riscv-packetizer] Candidates rejected by a shallow RAW chain");
+STATISTIC(NumRejectedMultipleProducers,
+          "[riscv-packetizer] Candidates needing two shallow producers");
+STATISTIC(NumSlotConstraintSplits, "[riscv-packetizer] Packets split because "
+                                   "slot constraints had no solution");
 STATISTIC(NumPacketConstraintSplits,
           "[riscv-packetizer] Packets split by dependency or slot constraints");
 
@@ -368,9 +374,8 @@ void RISCVPacketizerList::packetizeSDARegion(
 
   for (PlannedPacket &Packet : llvm::reverse(PacketStack)) {
     markShallowInternalReads(Packet.State);
-    NumShallowDataEdges += Packet.State.ShallowDataRegs.size();
-    if (Packet.State.ShallowProducer)
-      ++NumShallowEndpointPairs;
+    NumShallowDataEdges += Packet.State.ShallowEdges.size();
+    NumShallowEndpointPairs += Packet.State.ShallowPairs;
     MachineInstr *First = Packet.EmissionUnits.front()->getInstr();
     MachineInstr *Last = Packet.EmissionUnits.back()->getInstr();
     RISCVVLIW::finalizeRISCVBundle(
@@ -596,8 +601,22 @@ bool RISCVPacketizerList::buildTrialPacketState(
   if (RISCVVLIW::buildPacketLegalityState(
           TrialUnits, IID, !DisableShallowDependency, TrialState))
     return true;
-  if (!PacketState.SUnits.empty())
+  if (!PacketState.SUnits.empty()) {
     ++NumPacketConstraintSplits;
+    switch (TrialState.Failure) {
+    case RISCVVLIW::PacketFailure::ShallowChain:
+      ++NumRejectedShallowChain;
+      break;
+    case RISCVVLIW::PacketFailure::MultipleProducers:
+      ++NumRejectedMultipleProducers;
+      break;
+    case RISCVVLIW::PacketFailure::SlotConstraints:
+      ++NumSlotConstraintSplits;
+      break;
+    case RISCVVLIW::PacketFailure::Other:
+      break;
+    }
+  }
   return false;
 }
 
@@ -611,9 +630,8 @@ bool RISCVPacketizerList::commitCandidateToPacketState(SUnit *NewSU) {
   if (!buildTrialPacketState(NewSU, TrialState))
     return false;
   NumShallowDataEdges +=
-      TrialState.ShallowDataRegs.size() - PacketState.ShallowDataRegs.size();
-  if (!PacketState.ShallowProducer && TrialState.ShallowProducer)
-    ++NumShallowEndpointPairs;
+      TrialState.ShallowEdges.size() - PacketState.ShallowEdges.size();
+  NumShallowEndpointPairs += TrialState.ShallowPairs - PacketState.ShallowPairs;
   markShallowInternalReads(TrialState);
   PacketState = std::move(TrialState);
   return true;
@@ -631,26 +649,13 @@ bool RISCVPacketizerList::isLegalToPacketizeTogether(SUnit *SUI, SUnit *SUJ) {
 }
 
 bool RISCVPacketizerList::isLegalToPruneDependencies(SUnit *SUI, SUnit *SUJ) {
-  if (DisableShallowDependency)
+  if (!llvm::is_contained(PacketState.SUnits, SUJ) ||
+      !llvm::any_of(SUJ->Succs, [SUI](const SDep &Dep) {
+        return Dep.getSUnit() == SUI && Dep.getKind() == SDep::Data;
+      }))
     return false;
-  const InstrItineraryData *IID = MF.getSubtarget().getInstrItineraryData();
-  bool HasData = false;
-  for (const SDep &Dep : SUJ->Succs) {
-    if (Dep.getSUnit() != SUI || Dep.getKind() != SDep::Data)
-      continue;
-    HasData = true;
-    if (!Dep.isAssignedRegDep() ||
-        !RISCVVLIW::hasShallowHardwareUse(*SUI->getInstr(), Dep.getReg()) ||
-        !RISCVVLIW::isShallowDepOK(*SUJ->getInstr(),
-                                   RISCVVLIW::ShallowDepRole::Producer, IID) ||
-        !RISCVVLIW::isShallowDepOK(*SUI->getInstr(),
-                                   RISCVVLIW::ShallowDepRole::Consumer, IID))
-      return false;
-    if (PacketState.ShallowProducer && (PacketState.ShallowProducer != SUJ ||
-                                        PacketState.ShallowConsumer != SUI))
-      return false;
-  }
-  return HasData;
+  PacketDependencyState TrialState;
+  return buildTrialPacketState(SUI, TrialState);
 }
 
 bool RISCVPacketizerList::shouldAddToPacket(const MachineInstr &MI) {

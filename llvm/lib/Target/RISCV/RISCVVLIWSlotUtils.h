@@ -36,14 +36,27 @@ struct SlotPacket {
   SmallVector<int, DandelionSlots> Slots;
 };
 
+struct ShallowEdge {
+  SUnit *Producer;
+  SUnit *Consumer;
+  Register Reg;
+};
+
+enum class PacketFailure {
+  Other,
+  ShallowChain,
+  MultipleProducers,
+  SlotConstraints
+};
+
 /// Dependency and physical-slot solution for one tentative Dandelion packet.
 /// This state is shared by the pre-RA scheduler and the post-RA packetizer so
 /// both stages apply the same RAW/WAR/WAW and shallow-dependency rules.
 struct PacketLegalityState {
   SmallVector<SUnit *, DandelionSlots> SUnits;
-  SUnit *ShallowProducer = nullptr;
-  SUnit *ShallowConsumer = nullptr;
-  SmallVector<Register, 4> ShallowDataRegs;
+  SmallVector<ShallowEdge, DandelionSlots> ShallowEdges;
+  unsigned ShallowPairs = 0;
+  PacketFailure Failure = PacketFailure::Other;
   SlotOrderMatrix MustPrecede{};
   SmallVector<int, DandelionSlots> AssignedSlots;
 

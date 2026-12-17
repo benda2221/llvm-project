@@ -1,10 +1,17 @@
 # RUN: llc -mtriple=riscv32 -mcpu=dandelion -mattr=+m,+f,-d \
+# RUN:   -riscv-enable-sda-packetizer -run-pass=riscv-packetizer \
+# RUN:   -verify-machineinstrs -o - %s | FileCheck %s --check-prefix=SDA
+# RUN: llc -mtriple=riscv32 -mcpu=dandelion -mattr=+m,+f,-d \
 # RUN:   -run-pass=riscv-packetizer -verify-machineinstrs -o - %s \
 # RUN:   | FileCheck %s --check-prefix=PACKET
 # RUN: llc -mtriple=riscv32 -mcpu=dandelion -mattr=+m,+f,-d \
 # RUN:   -run-pass=riscv-packetizer,riscv-pack-padding \
 # RUN:   -verify-machineinstrs -o - %s \
 # RUN:   | FileCheck %s --check-prefix=PAD
+# RUN: llc -mtriple=riscv32 -mcpu=dandelion -mattr=+m,+f,-d \
+# RUN:   -riscv-disable-shallow-dependency -run-pass=riscv-packetizer \
+# RUN:   -verify-machineinstrs -o - %s \
+# RUN:   | FileCheck %s --check-prefix=DISABLED --implicit-check-not='{{\binternal\b}}'
 
 --- |
   define void @one_raw_pair() { ret void }
@@ -12,6 +19,9 @@
   define void @raw_chain() { ret void }
   define void @one_producer_two_consumers() { ret void }
   define void @two_producers_one_consumer() { ret void }
+  define void @independent_fanout_branch() { ret void }
+  define void @forward_after_redefinition() { ret void }
+  define void @matmul_pointer_branch() { ret void }
   define void @mul_raw() { ret void }
   define void @alu_war() { ret void }
   define void @alu_waw() { ret void }
@@ -61,18 +71,13 @@ body: |
     PseudoRET
 ...
 
-# A second Data endpoint pair closes the first packet.  Failed trial state must
-# not leave an internal-read mark on the second consumer: its producer is now
-# in the preceding packet.
+# Independent pairs can forward in the same packet.
 # PACKET-LABEL: name: two_raw_pairs
 # PACKET: BUNDLE {{[0-9]+}},
 # PACKET-NEXT: renamable $x13 = ADDI
 # PACKET-NEXT: renamable $x14 = ADD internal renamable $x13
 # PACKET-NEXT: renamable $x15 = XORI
-# PACKET-NEXT: }
-# PACKET-NEXT: BUNDLE {{[0-9]+}},
-# PACKET-NEXT: renamable $x16 = SUB renamable $x15
-# PACKET-NOT: internal renamable $x15
+# PACKET-NEXT: renamable $x16 = SUB internal renamable $x15
 
 ---
 name: raw_chain
@@ -86,7 +91,15 @@ body: |
     PseudoRET
 ...
 
-# A->B and B->C are two endpoint pairs and therefore cannot occupy one packet.
+# SDA builds the packet backwards, forwarding only the last edge of the chain.
+# SDA-LABEL: name: raw_chain
+# SDA: renamable $x13 = ADD
+# SDA-NEXT: }
+# SDA-NEXT: BUNDLE
+# SDA-NEXT: renamable $x14 = XOR renamable $x13
+# SDA-NEXT: renamable $x15 = SUB internal renamable $x14
+
+# A consumer cannot also act as a shallow producer in this packet.
 # PACKET-LABEL: name: raw_chain
 # PACKET: BUNDLE {{[0-9]+}},
 # PACKET-NEXT: renamable $x13 = ADD
@@ -108,15 +121,18 @@ body: |
     PseudoRET
 ...
 
-# The producer-to-second-consumer edge has a different endpoint pair.
+# Both consumers receive the same forwarded result.
+# SDA-LABEL: name: one_producer_two_consumers
+# SDA: BUNDLE
+# SDA-NEXT: renamable $x13 = ADDI
+# SDA-NEXT: renamable $x15 = XOR internal renamable $x13
+# SDA-NEXT: renamable $x14 = ADD internal renamable $x13
+
 # PACKET-LABEL: name: one_producer_two_consumers
 # PACKET: BUNDLE {{[0-9]+}},
 # PACKET-NEXT: renamable $x13 = ADDI
 # PACKET-NEXT: renamable $x14 = ADD internal renamable $x13
-# PACKET-NEXT: }
-# PACKET-NEXT: BUNDLE {{[0-9]+}},
-# PACKET-NEXT: renamable $x15 = XOR renamable $x13
-# PACKET-NOT: internal renamable $x13
+# PACKET-NEXT: renamable $x15 = XOR internal renamable $x13
 
 ---
 name: two_producers_one_consumer
@@ -130,7 +146,16 @@ body: |
     PseudoRET
 ...
 
-# The two producer-to-consumer Data edges also form two endpoint pairs.
+# SDA can include just one of the two producers with the consumer.
+# SDA-LABEL: name: two_producers_one_consumer
+# SDA: renamable $x13 = ADDI
+# SDA-NEXT: }
+# SDA-NEXT: BUNDLE
+# SDA-NEXT: renamable $x14 = XORI
+# SDA-NEXT: renamable $x15 = ADD renamable $x13, internal renamable $x14
+
+# In linear order a consumer needing two different producers starts a new packet with both
+# sources external, including the operand visited first in the rejected trial.
 # PACKET-LABEL: name: two_producers_one_consumer
 # PACKET: BUNDLE {{[0-9]+}},
 # PACKET-NEXT: renamable $x13 = ADDI
@@ -138,7 +163,101 @@ body: |
 # PACKET-NEXT: }
 # PACKET-NEXT: BUNDLE {{[0-9]+}},
 # PACKET-NEXT: renamable $x15 = ADD renamable $x13, renamable $x14
-# PACKET-NOT: internal
+# PACKET-NEXT: PseudoRET
+# PACKET-NEXT: }
+
+---
+name: independent_fanout_branch
+tracksRegLiveness: true
+body: |
+  bb.0:
+    successors: %bb.1
+    liveins: $x10, $x11
+    $x13 = ADDI $x10, 1
+    $x14 = ADD $x13, $x13
+    $x15 = XORI $x10, 7
+    $x16 = SUB $x11, $x15
+    BNE $x11, killed $x13, %bb.1
+
+  bb.1:
+    PseudoRET
+...
+
+# A->B, C->D and A->branch fit together. Both inputs of ADD come from A.
+# The final use in the branch kills A's result at packet exit.
+# PAD-LABEL: name: independent_fanout_branch
+# PAD: BUNDLE 3640313480, {{.*}}implicit-def dead $x13,
+# PAD-NEXT: $x0 = FEQ_S
+# PAD-NEXT: $x13 = ADDI $x10, 1
+# PAD-NEXT: $x14 = ADD internal $x13, internal $x13
+# PAD-NEXT: $x15 = XORI $x10, 7
+# PAD-NEXT: $x16 = SUB $x11, internal $x15
+# PAD-NEXT: $x0 = ADDI $x0, 0
+# PAD-NEXT: $x0 = ADDI $x0, 0
+# PAD-NEXT: BNE $x11, internal killed $x13, %bb.1
+# DISABLED-LABEL: name: independent_fanout_branch
+# DISABLED: $x13 = ADDI $x10, 1
+# DISABLED-NEXT: }
+# DISABLED-NEXT: BUNDLE
+# DISABLED-NEXT: $x14 = ADD $x13, $x13
+# DISABLED-NEXT: $x15 = XORI $x10, 7
+# DISABLED-NEXT: }
+# DISABLED-NEXT: BUNDLE
+# DISABLED-NEXT: $x16 = SUB $x11, $x15
+# DISABLED-NEXT: BNE $x11, killed $x13, %bb.1
+
+---
+name: forward_after_redefinition
+tracksRegLiveness: true
+body: |
+  bb.0:
+    liveins: $x10
+    $x13 = ADDI $x10, 1
+    $x14 = ADDI killed $x13, 2
+    $x13 = XORI $x10, 3
+    $x15 = ADDI $x13, 4
+    PseudoRET
+...
+
+# Two producers reuse x13. Each consumer must see its nearest lower writer,
+# and killing the first value must leave the second value live at packet exit.
+# PAD-LABEL: name: forward_after_redefinition
+# PAD: BUNDLE 3640313480, {{.*}}implicit-def $x13,
+# PAD-NEXT: $x0 = FEQ_S
+# PAD-NEXT: $x13 = ADDI $x10, 1
+# PAD-NEXT: $x14 = ADDI internal killed $x13, 2
+# PAD-NEXT: $x13 = XORI $x10, 3
+# PAD-NEXT: $x15 = ADDI internal $x13, 4
+
+---
+name: matmul_pointer_branch
+tracksRegLiveness: true
+body: |
+  bb.0:
+    successors: %bb.1
+    liveins: $x8, $x18, $x19, $x20, $x28, $x31
+    $x8 = MUL $x8, killed $x18
+    $x30 = MUL $x20, $x19
+    $x18 = ADDI $x31, 8
+    $x31 = ADDI $x18, 0
+    BNE $x18, $x28, %bb.1
+
+  bb.1:
+    PseudoRET
+...
+
+# The multiply reads the packet-entry pointer. The copy and branch both
+# forward the incremented pointer, even after padding reorders the multiply.
+# PAD-LABEL: name: matmul_pointer_branch
+# PAD: BUNDLE 3640313480, {{.*}}implicit killed $x18
+# PAD-NEXT: $x0 = FEQ_S
+# PAD-NEXT: $x18 = ADDI $x31, 8
+# PAD-NEXT: $x31 = ADDI internal $x18, 0
+# PAD-NEXT: $x8 = MUL $x8, killed $x18
+# PAD-NEXT: $x30 = MUL $x20, $x19
+# PAD-NEXT: $x0 = ADDI $x0, 0
+# PAD-NEXT: $x0 = ADDI $x0, 0
+# PAD-NEXT: BNE internal $x18, $x28, %bb.1
 
 ---
 name: mul_raw

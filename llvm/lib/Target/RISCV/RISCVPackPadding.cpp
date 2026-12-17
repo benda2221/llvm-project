@@ -135,8 +135,8 @@ bool RISCVPackPadding::padBundle(MachineBasicBlock &MBB, MachineInstr &Bundle) {
   Bundle.clearFlag(MachineInstr::BundledSucc);
   Bundle.clearFlag(MachineInstr::BundledPred);
 
-  // Clear bundle flags on all members.  InternalRead marks identify the one
-  // permitted shallow RAW edge and must survive physical slot reordering.
+  // InternalRead marks identify forwarded operands and must survive slot
+  // reordering when the bundle flags are cleared.
   for (MachineInstr *MI : BundleMembers) {
     MI->clearFlag(MachineInstr::BundledPred);
     MI->clearFlag(MachineInstr::BundledSucc);
